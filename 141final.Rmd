@@ -1,0 +1,364 @@
+---
+title: "final"
+author: "Donglai Liu 922160837"
+date: "2026-03-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+## Abstract
+This project looks at whether a significant wildfire will occur in the next month for a particular spatial grid cell. With a wildfire sample of 100,000 observations, I established notable fires with a cutoff of 300 acres and then combined the data into a monthly panel, using 1° × 1° spatial grids. A next-month fire indicator was set as the response variable, whereas the key predictors were the geographic location, seasonal terms, and recent fire history. I compared a baseline logistic regression model and a neural network model and tested them both through time-aware cross-validation by year with area under the ROC curve (AUC) as the main performance metric. The logistic regression reached a mean cross-validated AUC of 0.690, whereas the neural network reached a mean cross-validated AUC of 0.527. These findings indicate that, when using the current set of features, a more understandable and simpler model offered greater out-of-sample predictive accuracy compared to a more general nonlinear one.
+
+## Data Preprocessing
+The data analysis commenced with a sample of a wildfire comprising 100,000 observations. Out of the initial sample, I was left with variables to complete this prediction task: FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, and LONGITUDE. Since the modeling environment in the current report is structured on a monthly basis, I transformed the year and day-of-year variables into a calendar date and subsequently obtained the respective year and month of each fire occurrence.
+```{r}
+set.seed(141)
+
+suppressMessages({
+  library(tidyverse)
+  library(maps)
+  library(lubridate)
+  library(viridis)
+  library(slider)
+  library(pROC)
+  library(nnet)
+})
+
+wildfires <- read.csv(file = "wildfires_sample_100k (1).csv")
+
+dim(wildfires)
+names(wildfires)
+
+wildfires <- wildfires |>
+  select(FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, LONGITUDE)
+
+glimpse(wildfires)
+```
+
+```{r}
+wildfires |>
+  select(FIRE_YEAR, DISCOVERY_DOY) |>
+  head()
+
+wildfires <- wildfires |>
+  mutate(
+    FIRE_DATE = as.Date(
+      paste(FIRE_YEAR, DISCOVERY_DOY, sep = "-"),
+      format = "%Y-%j"
+    ),
+    YEAR = year(FIRE_DATE),
+    MONTH = month(FIRE_DATE)
+  )
+
+wildfires |>
+  select(FIRE_DATE, FIRE_YEAR, DISCOVERY_DOY, YEAR, MONTH) |>
+  head()
+
+fires <- wildfires
+```
+To narrow the data on larger and more operationally significant fire events, I categorized a notable wildfire as a fire with a FIRE_SIZE of 300 acres or above. In this rule, there were 1,381 notable fires represented in the sample. I then allocated to each prominent fire a 1° × 1° spatial grid by means of flooring latitude and longitude. Having generated a year-month index, I summed the records of notable fires by grid-cell-month to obtain the number of fires per grid-month and a binary variable indicating whether at least one notable fire had occurred during that month. This generated 1,312 observed grid-month combinations with significant fire activity.
+```{r}
+cutoff <- 300
+
+notable_fires <- fires |>
+  filter(FIRE_SIZE >= cutoff)
+
+cat("Notable fires:", nrow(notable_fires))
+```
+
+```{r}
+notable_fires <- notable_fires |>
+  mutate(
+    lat_bin = floor(LATITUDE),
+    lon_bin = floor(LONGITUDE),
+    ym = YEAR * 100 + MONTH
+  )
+
+grid_month_fire <- notable_fires |>
+  group_by(lat_bin, lon_bin, ym) |>
+  summarise(
+    n_fires = n(),
+    fire_this_month = 1L,
+    .groups = "drop"
+  )
+
+glimpse(grid_month_fire)
+head(grid_month_fire)
+```
+Subsequently, I built the modeling panel by selecting all the grid cells that had recorded at least one significant fire within the sample period and overlaying them on the entire monthly sequence between the earliest month observed and the most recent month observed. I then combined this entire panel with the grid-month fire data. In cases where there occurred grid-month combinations of which no significant fire was observed, instead of dropping the observations, I simply replaced that grid-month with zero. This was done due to the fact that the prediction problem needs both positive and negative cases. Having sorted observations in each cell in the grid by time, I defined the response variable y_next as the indicator of the presence of a significant fire in the next month.
+```{r}
+cells <- grid_month_fire |>
+  distinct(lat_bin, lon_bin)
+
+start_date <- as.Date(paste0(
+  min(grid_month_fire$ym) %/% 100, "-",
+  sprintf("%02d", min(grid_month_fire$ym) %% 100), "-01"
+))
+
+end_date <- as.Date(paste0(
+  max(grid_month_fire$ym) %/% 100, "-",
+  sprintf("%02d", max(grid_month_fire$ym) %% 100), "-01"
+))
+
+months <- tibble(date = seq.Date(start_date, end_date, by = "month")) |>
+  mutate(
+    year = year(date),
+    month = month(date),
+    ym = year * 100 + month
+  ) |>
+  select(ym, year, month)
+
+panel <- tidyr::crossing(cells, months) |>
+  left_join(grid_month_fire, by = c("lat_bin", "lon_bin", "ym")) |>
+  mutate(
+    n_fires = tidyr::replace_na(n_fires, 0L),
+    fire_this_month = tidyr::replace_na(fire_this_month, 0L)
+  ) |>
+  arrange(lat_bin, lon_bin, ym) |>
+  group_by(lat_bin, lon_bin) |>
+  mutate(
+    y_next = dplyr::lead(fire_this_month, 1L)
+  ) |>
+  ungroup() |>
+  filter(!is.na(y_next))
+
+glimpse(panel)
+head(panel)
+```
+I then developed the predictor variables in the models. The month structure was coded in terms of month_sin and month_cos, which are the month on a cyclical scale and which enable the models to reflect repetitions on an annual basis. I also built fire_roll12, which refers to the total number of significant fires in the past 12 months within the same grid cell, to capture the history of fire in the recent past. The ultimate modeling data used included 147,576 grid-month observations between 1992 and 2015. Table 1 records an account of the final dataset.
+```{r}
+panel <- panel |>
+  mutate(
+    month_sin = sin(2 * pi * month / 12),
+    month_cos = cos(2 * pi * month / 12)
+  )
+
+panel |>
+  select(month, month_sin, month_cos) |>
+  head()
+```
+
+```{r}
+panel <- panel |>
+  arrange(lat_bin, lon_bin, ym) |>
+  group_by(lat_bin, lon_bin) |>
+  mutate(
+    fire_roll12 = slider::slide_dbl(
+      n_fires,
+      sum,
+      .before = 11,
+      .complete = FALSE
+    )
+  ) |>
+  ungroup()
+
+panel |>
+  select(n_fires, fire_roll12) |>
+  summary()
+```
+
+```{r}
+dataset_summary <- tibble(
+  n_rows = nrow(panel),
+  year_min = min(panel$year),
+  year_max = max(panel$year),
+  spatial_unit = "1° by 1° grid",
+  temporal_unit = "month",
+  outcome = "next-month fire flag",
+  predictors = "lat, lon, month sin/cos, fire_roll12"
+)
+
+dataset_summary
+```
+## Exploratory Data Analysis
+I initially explored the spatial distribution of wildfire activity by finding an average monthly rate of fire occurrence in each grid cell. The heatmap obtained, as can be seen in Figure 1, reveals that not all space was occupied by fire activity. Instead, there were specific grid cells that exhibited a concentration of wildfire occurrence, implying that there existed significant spatial heterogeneity in risk. This trend contributes to the fact that geographic location variables are included in the models, as longitude and latitude seem to include some meaningful predictive data.
+```{r}
+spatial_eda <- panel |>
+  group_by(lat_bin, lon_bin) |>
+  summarise(
+    fire_rate = mean(fire_this_month),
+    total_fires = sum(n_fires),
+    .groups = "drop"
+  )
+
+ggplot(spatial_eda, aes(x = lon_bin, y = lat_bin, fill = fire_rate)) +
+  geom_tile() +
+  coord_fixed() +
+  scale_fill_viridis_c() +
+  labs(
+    title = "Fire rate by grid",
+    x = "Lon bin",
+    y = "Lat bin",
+    fill = "Fire rate"
+  )
+```
+I followed this by studying temporal variation, that is, by calculating the mean value of y_next each calendar month. The subsequent plot presented in Figure 2 demonstrates that there is evident seasonal variation in next-month fire risk. The monthly trend indicates that the incidents of wildfires are not year-round but instead follow a seasonal cycle of occurrence. The discovery encouraged cyclical seasonal predictors instead of using the month as an ordinary linear variable.
+```{r}
+month_eda <- panel |>
+  group_by(month) |>
+  summarise(
+    next_fire_rate = mean(y_next),
+    .groups = "drop"
+  )
+
+ggplot(month_eda, aes(x = month, y = next_fire_rate)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = 1:12) +
+  labs(
+    title = "Next-month fire by month",
+    x = "Month",
+    y = "Mean next-fire rate"
+  )
+```
+I also looked at the distributions of n_fires and fire_roll12. The summary statistics demonstrate that the majority of grid-month observations did not have significant fires, which indicates the sparse and imbalanced structure of the outcome. Meanwhile, the fire_roll12 displayed inconsistencies between the observations, as there were grid cells where fire activity was repeated in the last 12 months. Collectively, these trends imply that the recent history of fires might have some practical information that can be utilized in predictions over a short period of time, despite the low overall rate of events.
+Comprehensively, the exploratory discussion indicates that the data possesses three key characteristics: the risk of wildfires is a spatially varying phenomenon, moving in a predictable manner throughout the calendar year, and the recent history of fire can be utilized to detect higher levels of short-term risk. The results were directly fed into the predictor set applied in the modeling phase.
+
+## Modeling
+To tackle the prediction task, I tested two models: a baseline logistic regression and a neural network. The set of predictors was identical in both models to ensure that the comparison would capture differences in model structure, and not differences in the information at hand.
+```{r}
+model_df <- panel |>
+  transmute(
+    y_next = factor(y_next, levels = c(0, 1)),
+    year,
+    lat_bin,
+    lon_bin,
+    month_cos,
+    month_sin,
+    fire_roll12
+  ) |>
+  tidyr::drop_na()
+
+glimpse(model_df)
+```
+The initial logistic regression model could be stated as follows:
+
+logit(P(y_next = 1)) = beta0 + beta1 * lat_bin + beta2 * lon_bin + beta3 * month_cos + beta4 * month_sin + beta5 * fire_roll12
+
+This model is a natural baseline due to the binary response variable and easy interpretation specification. It offers an excellent point of reference to determine if geographic location, seasonality, and the recent fire history are systematically associated with next-month fire occurrence.
+```{r}
+form <- y_next ~ lat_bin + lon_bin + month_cos + month_sin + fire_roll12
+target <- "y_next"
+
+logit_fit <- glm(
+  form,
+  data = model_df,
+  family = binomial
+)
+
+summary(logit_fit)
+```
+The fitted logistic regression output shows that multiple predictors were statistically significant. Specifically, month_cos, month_sin and fire_roll12 were all very significant, and this indicates that seasonality and recent fire history have a high association with the risk of wildfire in the next month. The coefficient on fire_roll12 was positive, which meant that grid cells that experienced more prominent fires in the last 12 months were more likely to experience greater fire risk in the next month, other factors being held constant. The latitude term was realized to be statistically significant, and the longitude term was not significant in this specific specification.
+In the second model, I applied a neural network whose formula and predictors were the same. The model was estimated with one hidden layer with size 5, a decay that was set to 1 × 10^-4 and a maximum of 200 iterations. The reason behind the inclusion of this model is that, in theory, a neural network is capable of representing a nonlinear relationship and more complicated interactions among predictors than an additive logistic regression can.
+These two models play various roles in the analysis. The logistic regression has a simpler and more understandable benchmark, whereas the neural network has a more adaptable nonlinear substitution. A comparison between them lets us determine whether the extra flexibility of the neural network leads to better predictive performance in the existing data form and set of predictors.
+## Model Fitting and Validation
+  Time-aware cross-validation was performed by year as opposed to a random train-test split during model evaluation. This option was necessary since the prediction task is inherently a time-related endeavor: the aim is to make use of historical data to forecast future fire presence. Randomization would confound early and late observations and might cause an information leak, whereas time-ordered validation preserves the actual forecasting structure of the problem.
+I adopted an expanding-window validation sequence. The initial training period was done with the first three years of data, and all the other folds were trained on all years up to a specified endpoint, and validated the next year. The model, in the first fold, was trained on data up to 1994 and verified in 1995. This was done year after year until the sample had finished, resulting in 20 validation folds. Both models were subjected to the same validation framework.
+```{r}
+years <- sort(unique(model_df$year))
+min_train_years <- 3
+
+cv_res <- tibble(
+  train_end = years[min_train_years:(length(years) - 2)],
+  val_year = years[(min_train_years + 1):(length(years) - 1)]
+) |>
+  mutate(
+    auc_logit = purrr::map2_dbl(train_end, val_year, function(tr_end, va_year) {
+      train <- model_df |>
+        filter(year <= tr_end)
+
+      valid <- model_df |>
+        filter(year == va_year)
+
+      fit <- glm(
+        form,
+        data = train,
+        family = binomial
+      )
+
+      p_hat <- predict(fit, newdata = valid, type = "response")
+
+      roc_obj <- pROC::roc(
+        response = valid[[target]],
+        predictor = p_hat,
+        quiet = TRUE
+      )
+
+      as.numeric(pROC::auc(roc_obj))
+    }),
+
+    auc_nn = purrr::map2_dbl(train_end, val_year, function(tr_end, va_year) {
+      train <- model_df |>
+        filter(year <= tr_end)
+
+      valid <- model_df |>
+        filter(year == va_year)
+
+      fit_nn <- nnet::nnet(
+        form,
+        data = train,
+        size = 5,
+        decay = 1e-4,
+        maxit = 200,
+        trace = FALSE
+      )
+
+      p_hat <- predict(fit_nn, newdata = valid, type = "raw")
+
+      if (is.matrix(p_hat)) {
+        p_hat <- p_hat[, ncol(p_hat)]
+      }
+
+      roc_obj <- pROC::roc(
+        response = valid[[target]],
+        predictor = as.numeric(p_hat),
+        quiet = TRUE
+      )
+
+      as.numeric(pROC::auc(roc_obj))
+    })
+  )
+
+cv_res
+```
+I calculated the area under the ROC curve, or AUC, of each of the validation folds. The selection of AUC was based on the fact that it quantifies the discriminatory capacity of the model to differentiate between positive and negative cases at all possible classification thresholds and is thus best applicable in a comparison of binary prediction models in an imbalanced context. I further created the annual validation AUC values of both models to determine their stability over time, as illustrated in Figure 3.
+```{r}
+cv_long <- cv_res |>
+  pivot_longer(
+    cols = c(auc_logit, auc_nn),
+    names_to = "model",
+    values_to = "auc"
+  )
+
+ggplot(cv_long, aes(x = val_year, y = auc, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "CV AUC by year",
+    x = "Val year",
+    y = "AUC",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+avg_logit <- mean(cv_res$auc_logit)
+avg_nn <- mean(cv_res$auc_nn)
+
+cat(
+  "Mean CV AUC — logit:", round(avg_logit, 3),
+  "; NN:", round(avg_nn, 3), "."
+)
+```
+The findings indicate that the logistic regression was always superior to the neural network on out-of-sample validation. The average cross-validated AUC using logistic regression was 0.690, with the average cross-validated AUC using the neural network being 0.527. The logistic model showed higher discrimination in most of the years of validation, whereas the neural network, in many cases, provides close results to random classification. This implies that the more flexible model failed to predict better in the present feature set.
+The most likely reason is that the predictor set is considerably small and is characterized by large spatial, seasonal, and recent-history signals. In such circumstances, the additive logistic specification can possibly already incorporate the majority of the available predictive structure, and the neural network has little room to gain the advantage of higher flexibility. Moreover, the neural network might not have received sufficient signal to robustly deduce more complicated patterns, as the response is infrequent and the dataset is sparse on an event basis.
+Generally, the validation findings substantiate the logistic regression as the more robust model to use in this report. Notably, this is inferred on the basis of out-of-sample performance over a temporally suitable validation design as opposed to in-sample fit or model complexity itself.
+
+## Summary
+  The project formulated distinctive wildfire prediction as a spatial-temporal binary classification issue delimited on 1° × 1° grid cells and monthly intervals. Following the identification of notable fires using a 300-acre cutoff, I built a panel dataset where the response variable was whether a notable fire would occur the next month. The resulting dataset made it possible to model wildfire risk based on location, seasonality, and recent fire history.
+The exploratory analysis revealed that both space and time had a significant variation in the occurrence of wildfires. The fire activity was localized in specific grid cells, and the chance of next-month fire varied within the calendar months, which showed definite seasonal organization. Moreover, the recent fire history was distributed unevenly across the grid cells and provided a conceivable source of predictive information. These results were a strong motivating factor for the predictors that were used in the models.
+Of the two models discussed, the logistic regression was clearly better in time-sensitive cross-validation than the neural network was. Despite the fact that the neural network was a more flexible nonlinear specification, it failed to produce higher out-of-sample discrimination with the observed data and feature combination. Rather, the logistic model that was simpler and easier to interpret had a significantly larger mean AUC and thus was taken as the model of choice in this analysis.
+Critical limitations also apply in this project. The models solely depend on geographic position, month, and last fire history and fail to integrate weather, fuel conditions, drought, vegetation, and human activity variables, which may provide important determinants of wildfire risk. Predictive performance might be enhanced in the future by adding more environmental covariates and testing other spatial resolutions. However, in the context of this report, the analysis gives a simple and totally sound methodological comparison of two predictive methods and demonstrates that a well-validated baseline model can perform better in comparison to a more sophisticated one.
